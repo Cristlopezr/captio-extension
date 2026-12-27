@@ -1,0 +1,19 @@
+services:
+  backend:
+    build: ./apps/backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./apps/backend:/app
+      - huggingface-cache:/root/.cache/huggingface
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  huggingface-cache:

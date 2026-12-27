@@ -1,6 +1,6 @@
 # SubSync
 
-A hybrid TypeScript + Python monorepo for a YouTube browser extension that generates, stores, and overlays Spanish-translated subtitles with **speaker diarization** (distinct colors per speaker) and **simultaneous speech support**.
+A hybrid TypeScript + Python monorepo for a YouTube browser extension that generates, stores, and overlays Spanish-translated subtitles.
 
 ---
 
@@ -10,14 +10,12 @@ A hybrid TypeScript + Python monorepo for a YouTube browser extension that gener
 The repository is organized as a monorepo (`apps/extension` and `apps/backend`) and currently contains the working browser extension prototype:
 - **Chrome Manifest V3** extension built with **React + TypeScript + Vite** under `apps/extension/`.
 - Injects into YouTube `/watch` pages ([apps/extension/src/content.tsx](apps/extension/src/content.tsx)) and mounts a control button next to the video actions bar.
-- Renders overlaid subtitles inside the YouTube player (`.html5-video-player`) via a React portal ([apps/extension/src/App.tsx](apps/extension/src/App.tsx)), supporting:
-  - Distinct text colors per speaker (`speaker`).
-  - Automatic vertical stacking when two or more people speak at the same time.
+- Renders overlaid subtitles inside the YouTube player (`.html5-video-player`) via a React portal ([apps/extension/src/App.tsx](apps/extension/src/App.tsx)).
 - Subtitle data is currently hardcoded in `apps/extension/src/App.tsx` as sample cues (manually generated from audio downloaded with `yt-dlp` and processed with an LLM).
-- `apps/backend/` is initialized as the home for the upcoming Python API and processing worker.
+- `apps/backend/` has a working Dockerized **FastAPI** scaffold (`GET /health`) managed with `uv`, pre-configured with `faster-whisper`, `yt-dlp`, `boto3`, and NVIDIA GPU passthrough via `docker-compose.yml`.
 
 ### Vision (Full Application)
-Connect the extension to a **Python backend** backed by **AWS DynamoDB + S3** to automate the entire pipeline end to end: audio extraction, speech transcription and speaker diarization (**WhisperX**), Spanish translation via a pluggable **LLM**, and shared storage reusable across users.
+Connect the extension to a **Python backend** backed by **AWS DynamoDB + S3** to automate the entire pipeline end to end: audio extraction, speech transcription (**faster-whisper**), Spanish translation via a pluggable **LLM**, and shared storage reusable across users.
 
 ---
 
@@ -46,8 +44,8 @@ When a user clicks **"Generate Subtitles"**:
 1. **Idempotency check:** The backend queries **DynamoDB** by `(video_id, language)` again to prevent duplicate processing.
 2. **Job record creation:** If no record exists, it inserts a DynamoDB item with `status: "processing"`.
 3. **Audio download (`yt-dlp`):** Downloads the best audio track from YouTube using `yt_dlp` (`format: "bestaudio/best"`).
-4. **Transcription & speaker diarization (`WhisperX`):** Runs locally on an NVIDIA GPU during development to generate accurate timestamps and label who spoke what and when (`speaker`).
-5. **Translation (`LLM`):** Sends the diarized transcript to an LLM (behind a decoupled provider interface so free or low-cost models can be swapped in easily) to translate into natural Spanish while preserving timestamps, speaker IDs, and overlapping speech.
+4. **Transcription (`faster-whisper`):** Runs locally on an NVIDIA GPU during development to transcribe the audio into timestamped segments (`start`, `end`, `text`).
+5. **Translation (`LLM`):** Sends the transcript to an LLM (behind a decoupled provider interface so free or low-cost models can be swapped in easily) to translate into natural Spanish while preserving timestamps.
 6. **Storage & completion:** Uploads the final subtitle JSON to **AWS S3** and updates the **DynamoDB** item to `status: "completed"` (along with the S3 object reference).
 
 ---
@@ -58,10 +56,10 @@ When a user clicks **"Generate Subtitles"**:
 - **React 19** + **TypeScript** + **Vite 8** (managed with `pnpm`)
 - **Chrome Extension Manifest V3** (`apps/extension/public/manifest.json`)
 
-### Backend & Processing (`apps/backend` — Planned)
-- **Python** (HTTP API + background worker, managed separately from Node/pnpm)
+### Backend & Processing (`apps/backend` — In Progress)
+- **Python** (FastAPI HTTP API + background worker, managed with `uv`)
 - **yt-dlp** for downloading YouTube audio
-- **WhisperX** (running locally on NVIDIA GPU during development; speaker diarization via `pyannote`)
+- **faster-whisper** (running locally on NVIDIA GPU during development)
 - **Pluggable LLM provider** for Spanish translation (TBD, prioritizing free or minimal-cost models)
 
 ### AWS Infrastructure
@@ -74,7 +72,7 @@ When a user clicks **"Generate Subtitles"**:
 ### Initial Design Decisions
 - **English-first codebase and docs:** All code, identifiers, UI strings, and documentation are written in English; generated subtitles default to Spanish (`es`).
 - **No authentication in v1:** Generated subtitles act as a shared cache keyed by `(video_id, language)`.
-- **Near-zero development cost:** Local NVIDIA GPU execution for WhisperX, free/low-cost LLM provider, and lightweight DynamoDB + S3 usage.
+- **Near-zero development cost:** Local NVIDIA GPU execution for faster-whisper, free/low-cost LLM provider, and lightweight DynamoDB + S3 usage.
 - **No automatic polling initially:** While a video is in `processing`, the extension displays a generating state; automatic status polling is deferred to a later iteration.
 
 ---
@@ -88,13 +86,11 @@ The file stored in S3 and consumed by the extension is a JSON array of cues:
   {
     "start": 17.6,
     "end": 18.8,
-    "speaker": 2,
     "text": "Oiga, ¿por qué así...?"
   },
   {
-    "start": 18.2,
+    "start": 18.9,
     "end": 20.1,
-    "speaker": 3,
     "text": "¡Ay, este es mi lugar!"
   }
 ]
@@ -102,9 +98,7 @@ The file stored in S3 and consumed by the extension is a JSON array of cues:
 
 ### Key Format Rules
 - `start` / `end`: timestamps in seconds (`number`).
-- `speaker`: numeric speaker identifier (`1`, `2`, `3`, ...), mapped to a distinct color in the player overlay.
 - `text`: translated subtitle line (Spanish).
-- **Simultaneous speech:** Two or more cues may have overlapping `[start, end]` intervals. The extension renders all cues active at `video.currentTime` **stacked vertically** (one above the other, never overlapping visually), colored by speaker.
 
 ---
 
@@ -124,7 +118,12 @@ subsync/
 │   │   │   └── main.tsx           # Standard Vite entry point
 │   │   ├── vite.config.ts         # Build setup outputting content.js
 │   │   └── package.json
-│   └── backend/                   # Python API & async subtitle pipeline (planned)
+│   └── backend/                   # Python FastAPI service & async subtitle pipeline (in progress)
+│       ├── Dockerfile             # Python 3.11 + uv + CUDA 12 runtime libs (cuBLAS, cuDNN 9)
+│       ├── main.py                # FastAPI entrypoint (GET /health)
+│       ├── pyproject.toml         # Python dependencies
+│       └── uv.lock                # Locked dependency versions
+├── docker-compose.yml             # Backend container with hot reload, HF cache, and NVIDIA GPU
 └── README.md
 ```
 
@@ -152,13 +151,36 @@ This outputs the extension bundle to `apps/extension/dist/` (`content.js` and `m
 
 ---
 
+## Local Development (Backend)
+
+### Prerequisites
+- Docker (no local Python or `uv` installation required)
+- NVIDIA GPU with Docker GPU support enabled (Docker Desktop + WSL2 on Windows, or NVIDIA Container Toolkit on Linux)
+
+### Run the Backend
+From the repository root:
+```bash
+docker compose up --build
+```
+
+The API runs on `http://localhost:8000` (health check: `GET /health`).
+
+### Add Python Dependencies
+From the repository root (PowerShell):
+```powershell
+docker run --rm -v "${PWD}\apps\backend:/app" -w /app ghcr.io/astral-sh/uv:python3.11-bookworm-slim uv add --no-sync <package>
+```
+
+---
+
 ## Roadmap
 
-- [x] Extension MVP on YouTube with subtitle overlay, speaker colors, and simultaneous speech stacking
+- [x] Extension MVP on YouTube with subtitle overlay
 - [x] Audio extraction proof of concept with `yt-dlp`
-- [ ] Scaffold Python backend (API + background job execution)
+- [x] Scaffold Dockerized FastAPI backend with `uv` and NVIDIA GPU support
+- [ ] Implement background job execution in the backend
 - [ ] Integrate AWS DynamoDB (`video_id` + `language` + `status`) and S3
-- [ ] Integrate local `yt-dlp` + `WhisperX` (NVIDIA GPU) pipeline
-- [ ] Implement decoupled LLM translation layer preserving JSON schema and overlapping cues
+- [ ] Integrate local `yt-dlp` + `faster-whisper` (NVIDIA GPU) pipeline
+- [ ] Implement decoupled LLM translation layer preserving JSON schema and timestamps
 - [ ] Connect extension to backend (generate, generating, ON/OFF, and error/retry states)
 - [ ] Future improvements: status polling, multi-language support, cloud GPU deployment
