@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 
-app = FastAPI(title="SubSync Backend")
+app = FastAPI(title="SubIt Backend")
 
 
 @app.get("/health")
