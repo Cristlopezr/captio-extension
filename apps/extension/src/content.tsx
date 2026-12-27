@@ -14,13 +14,13 @@ function findTarget(): Element | null {
 
 function mount(): boolean {
     if (!window.location.pathname.startsWith('/watch')) return true;
-    if (document.getElementById('subit-root')) return true;
+    if (document.getElementById('captio-root')) return true;
 
     const target = findTarget();
     if (!target) return false;
 
     const container = document.createElement('div');
-    container.id = 'subit-root';
+    container.id = 'captio-root';
     container.style.display = 'inline-flex';
     container.style.alignItems = 'center';
     target.appendChild(container);

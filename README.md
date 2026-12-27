@@ -1,4 +1,4 @@
-# SubIt
+# Captio
 
 A hybrid TypeScript + Python monorepo for a YouTube browser extension that generates, stores, and overlays Spanish-translated subtitles.
 
@@ -104,10 +104,10 @@ The file stored in S3 and consumed by the extension is a JSON array of cues:
 
 ## Monorepo Structure
 
-SubIt uses a simple folder-based hybrid monorepo keeping the TypeScript extension and the Python backend side by side so API contracts and the subtitle JSON schema stay in sync:
+Captio uses a simple folder-based hybrid monorepo keeping the TypeScript extension and the Python backend side by side so API contracts and the subtitle JSON schema stay in sync:
 
 ```text
-subit/
+captio/
 ├── apps/
 │   ├── extension/                 # Browser extension (React + TypeScript + Vite + pnpm)
 │   │   ├── public/
