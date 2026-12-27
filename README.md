@@ -156,6 +156,15 @@ This outputs the extension bundle to `apps/extension/dist/` (`content.js` and `m
 ### Prerequisites
 - Docker (no local Python or `uv` installation required)
 - NVIDIA GPU with Docker GPU support enabled (Docker Desktop + WSL2 on Windows, or NVIDIA Container Toolkit on Linux)
+- AWS CLI v2 (for local AWS authentication)
+
+### AWS Authentication
+Sign in to AWS locally before starting the backend:
+```bash
+aws login --profile captio
+```
+
+Temporary sessions expire after ~12 hours; re-run `aws login --profile captio` to refresh them. To use a different profile name or region, set `AWS_PROFILE` / `AWS_DEFAULT_REGION` in a local `.env` file.
 
 ### Run the Backend
 From the repository root:

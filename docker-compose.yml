@@ -6,6 +6,11 @@ services:
     volumes:
       - ./apps/backend:/app
       - huggingface-cache:/root/.cache/huggingface
+      - ${HOME:-${USERPROFILE}}/.aws/config:/root/.aws/config:ro
+      - ${HOME:-${USERPROFILE}}/.aws/login/cache:/root/.aws/login/cache
+    environment:
+      - AWS_PROFILE=${AWS_PROFILE:-captio}
+      - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
     command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
     deploy:
       resources:

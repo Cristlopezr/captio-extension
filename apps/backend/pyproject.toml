@@ -5,7 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "boto3>=1.45.8",
+    "boto3[crt]>=1.45.8",
     "fastapi>=0.168.5",
     "faster-whisper>=1.2.1",
     "pydantic-settings>=2.16.4",
