@@ -7,12 +7,11 @@ A hybrid TypeScript + Python monorepo for a YouTube browser extension that gener
 ## Current Status vs. Project Vision
 
 ### Current Status (MVP)
-The repository is organized as a monorepo (`apps/extension` and `apps/backend`) and currently contains the working browser extension prototype:
-- **Chrome Manifest V3** extension built with **React + TypeScript + Vite** under `apps/extension/`.
+The repository is organized as a monorepo (`apps/extension` and `apps/backend`) with the extension connected to the FastAPI backend and AWS DynamoDB:
+- **Chrome & Firefox Manifest V3** extension built with **React + TypeScript + Vite** under `apps/extension/`.
 - Injects into YouTube `/watch` pages ([apps/extension/src/content.tsx](apps/extension/src/content.tsx)) and mounts a control button next to the video actions bar.
-- Renders overlaid subtitles inside the YouTube player (`.html5-video-player`) via a React portal ([apps/extension/src/App.tsx](apps/extension/src/App.tsx)).
-- Subtitle data is currently hardcoded in `apps/extension/src/App.tsx` as sample cues (manually generated from audio downloaded with `yt-dlp` and processed with an LLM).
-- `apps/backend/` has a working Dockerized **FastAPI** scaffold (`GET /health`) managed with `uv`, pre-configured with `faster-whisper`, `yt-dlp`, `boto3`, and NVIDIA GPU passthrough via `docker-compose.yml`.
+- Routes all backend HTTP requests through an MV3 background script ([apps/extension/src/background.ts](apps/extension/src/background.ts)) via `chrome.runtime.sendMessage`, updating Spanish UI states in [apps/extension/src/App.tsx](apps/extension/src/App.tsx) (`Cargando...`, `Generar subtítulos`, `Generando subtítulos...`, `Subtítulos: ON / OFF`, `Error al generar (Reintentar)`, `Error de conexión`) and handling YouTube SPA navigation (`yt-navigate-finish`). Subtitle overlay rendering is paused until S3 integration lands.
+- `apps/backend/` runs a Dockerized **FastAPI** service managed with `uv`, connected to **AWS DynamoDB** (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`) with `pydantic-settings` configuration and CORS, and pre-configured with `faster-whisper`, `yt-dlp`, `boto3`, and NVIDIA GPU passthrough via `docker-compose.yml`.
 
 ### Vision (Full Application)
 Connect the extension to a **Python backend** backed by **AWS DynamoDB + S3** to automate the entire pipeline end to end: audio extraction, speech transcription (**faster-whisper**), Spanish translation via a pluggable **LLM**, and shared storage reusable across users.
@@ -54,7 +53,7 @@ When a user clicks **"Generate Subtitles"**:
 
 ### Extension (`apps/extension` — Current)
 - **React 19** + **TypeScript** + **Vite 8** (managed with `pnpm`)
-- **Chrome Extension Manifest V3** (`apps/extension/public/manifest.json`)
+- **Chrome & Firefox Extension Manifest V3** (`apps/extension/public/manifest.json`)
 
 ### Backend & Processing (`apps/backend` — In Progress)
 - **Python** (FastAPI HTTP API + background worker, managed with `uv`)
@@ -70,7 +69,7 @@ When a user clicks **"Generate Subtitles"**:
 - **S3:** Stores the final subtitle JSON files (e.g. `subtitles/{video_id}/{language}.json`).
 
 ### Initial Design Decisions
-- **English-first codebase and docs:** All code, identifiers, UI strings, and documentation are written in English; generated subtitles default to Spanish (`es`).
+- **English-first codebase and docs, Spanish UI:** All code, identifiers, and documentation are written in English; extension UI labels and generated subtitles default to Spanish (`es`).
 - **No authentication in v1:** Generated subtitles act as a shared cache keyed by `(video_id, language)`.
 - **Near-zero development cost:** Local NVIDIA GPU execution for faster-whisper, free/low-cost LLM provider, and lightweight DynamoDB + S3 usage.
 - **No automatic polling initially:** While a video is in `processing`, the extension displays a generating state; automatic status polling is deferred to a later iteration.
@@ -111,18 +110,26 @@ captio/
 ├── apps/
 │   ├── extension/                 # Browser extension (React + TypeScript + Vite + pnpm)
 │   │   ├── public/
-│   │   │   └── manifest.json      # Chrome Extension Manifest V3 config
+│   │   │   └── manifest.json      # Chrome + Firefox Manifest V3 config
 │   │   ├── src/
+│   │   │   ├── types/
+│   │   │   │   └── subtitles.ts   # Shared TypeScript types for API/messaging contract
+│   │   │   ├── background.ts      # MV3 background script handling backend HTTP requests
 │   │   │   ├── content.tsx        # Content script mounting React on YouTube (/watch)
-│   │   │   ├── App.tsx            # Control button and subtitle overlay (MVP)
+│   │   │   ├── App.tsx            # Control button & subtitle state machine
 │   │   │   └── main.tsx           # Standard Vite entry point
-│   │   ├── vite.config.ts         # Build setup outputting content.js
+│   │   ├── vite.config.ts         # Build setup outputting content.js and background.js
 │   │   └── package.json
 │   └── backend/                   # Python FastAPI service & async subtitle pipeline (in progress)
 │       ├── Dockerfile             # Python 3.11 + uv + CUDA 12 runtime libs (cuBLAS, cuDNN 9)
-│       ├── main.py                # FastAPI entrypoint (GET /health)
+│       ├── config.py              # pydantic-settings configuration (DYNAMODB_TABLE_NAME, CORS_ORIGIN_REGEX)
+│       ├── dynamodb.py            # AWS DynamoDB repository (get / create / retry)
+│       ├── schemas.py             # Pydantic request/response models
+│       ├── main.py                # FastAPI entrypoint (GET /health, GET/POST /subtitles)
 │       ├── pyproject.toml         # Python dependencies
 │       └── uv.lock                # Locked dependency versions
+├── specs/                         # Feature specifications
+├── .env.example                   # Environment variable template
 ├── docker-compose.yml             # Backend container with hot reload, HF cache, and NVIDIA GPU
 └── README.md
 ```
@@ -141,13 +148,18 @@ pnpm install
 pnpm build
 ```
 
-This outputs the extension bundle to `apps/extension/dist/` (`content.js` and `manifest.json`).
+This outputs the extension bundle to `apps/extension/dist/` (`content.js`, `background.js`, and `manifest.json`).
 
 ### Load in Chrome / Edge / Brave
 1. Open `chrome://extensions/`
 2. Enable **Developer mode**
 3. Click **Load unpacked** and select the `apps/extension/dist/` directory
 4. Open any YouTube video to test the extension
+
+### Load in Firefox
+1. Open `about:debugging#/runtime/this-firefox`
+2. Click **Load Temporary Add-on...** and select `apps/extension/dist/manifest.json`
+3. Open any YouTube video to test the extension
 
 ---
 
@@ -175,7 +187,7 @@ From the repository root:
 docker compose up --build
 ```
 
-The API runs on `http://localhost:8000` (health check: `GET /health`).
+The API runs on `http://localhost:8000` (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`, interactive docs at `/docs`).
 
 ### Add Python Dependencies
 From the repository root (PowerShell):
@@ -190,9 +202,10 @@ docker run --rm -v "${PWD}\apps\backend:/app" -w /app ghcr.io/astral-sh/uv:pytho
 - [x] Extension MVP on YouTube with subtitle overlay
 - [x] Audio extraction proof of concept with `yt-dlp`
 - [x] Scaffold Dockerized FastAPI backend with `uv` and NVIDIA GPU support
+- [x] Integrate AWS DynamoDB (`video_id` + `language` + `status`) metadata endpoints
+- [x] Connect extension to backend (generate, generating, ON/OFF, and error/retry states)
 - [ ] Implement background job execution in the backend
-- [ ] Integrate AWS DynamoDB (`video_id` + `language` + `status`) and S3
+- [ ] Integrate AWS S3 storage and render fetched subtitle cues in the YouTube player
 - [ ] Integrate local `yt-dlp` + `faster-whisper` (NVIDIA GPU) pipeline
 - [ ] Implement decoupled LLM translation layer preserving JSON schema and timestamps
-- [ ] Connect extension to backend (generate, generating, ON/OFF, and error/retry states)
 - [ ] Future improvements: status polling, multi-language support, cloud GPU deployment
