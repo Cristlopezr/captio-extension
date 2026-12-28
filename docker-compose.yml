@@ -3,6 +3,8 @@ services:
     build: ./apps/backend
     ports:
       - "8000:8000"
+    env_file:
+      - ./.env
     volumes:
       - ./apps/backend:/app
       - huggingface-cache:/root/.cache/huggingface
@@ -11,12 +13,6 @@ services:
     environment:
       - AWS_PROFILE=${AWS_PROFILE:-captio}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
-      - DYNAMODB_TABLE_NAME
-      - CORS_ORIGIN_REGEX
-      - WHISPER_MODEL_SIZE=${WHISPER_MODEL_SIZE:-small}
-      - WHISPER_DEVICE=${WHISPER_DEVICE:-cuda}
-      - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-float16}
-      - WHISPER_VAD_FILTER=${WHISPER_VAD_FILTER:-true}
     command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
     deploy:
       resources:
