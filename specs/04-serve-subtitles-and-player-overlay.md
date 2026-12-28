@@ -1,6 +1,6 @@
 # SPEC 04 — Serve subtitle JSON from S3 and render synchronized YouTube player overlay
 
-> **Status:** Approved
+> **Status:** Implemented
 > **Depends on:** SPEC 01, SPEC 03
 > **Date:** 2026-12-28
 > **Objective:** Embed the subtitle JSON cues from AWS S3 into completed FastAPI subtitle responses and render a synchronized, preference-persisted subtitle overlay inside the YouTube video player when the user enables `Subtítulos: ON`.
@@ -106,8 +106,8 @@ Conventions:
    - Locate `.html5-video-player` and render the overlay via `createPortal` into it (re-checking cleanly if the player mounts slightly after the actions bar).
    - Locate `<video class="html5-main-video">` inside the player and subscribe to `timeupdate` and `seeked` events (plus an immediate sync on mount or when `cues`/`visible` changes), cleaning up listeners on unmount or video change.
    - Pre-sort cues by `start` ascending and compute `maxCueDuration` via `useMemo`; implement binary search to find all active cues where `start <= currentTime < end` in `O(log n + k)` time.
-   - Track fullscreen state (`fullscreenchange` / `.ytp-fullscreen`) to scale font size appropriately.
-   - Render `null` when `!visible` or there are no active cues; otherwise render a `pointer-events: none` bottom-centered container above YouTube's control bar with stacked cue lines styled with white text on a semi-transparent dark background (`rgba(0, 0, 0, 0.75)`).
+   - Scale font size proportionally to `.html5-video-player` width via `ResizeObserver` (clamped between `15px` and `36px`, disconnecting the observer on cleanup), and track fullscreen state (`fullscreenchange` / `.ytp-fullscreen`) for bottom offset and padding.
+   - Render `null` when `!visible` or there are no active cues; otherwise render a `pointer-events: none` bottom-centered container above YouTube's control bar with stacked cue lines styled with white text on a semi-transparent dark background (`rgba(8, 8, 8, 0.92)`).
 6. **Wire preference persistence, cues state, error handling, and overlay in `App.tsx`:** Update `apps/extension/src/App.tsx`:
    - Read `captio:subtitlesEnabled` from `chrome.storage.local` on mount (falling back to `false` if unavailable) and write back whenever the user toggles `Subtítulos: ON / OFF`.
    - Store `cues` in component state for the active `videoId`, resetting `cues` to `[]` on `yt-navigate-finish` while keeping `subtitlesOn` synced to the persisted preference.

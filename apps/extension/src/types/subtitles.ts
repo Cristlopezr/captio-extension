@@ -1,11 +1,18 @@
 export type SubtitleStatus = 'processing' | 'completed' | 'failed';
 
+export interface SubtitleCue {
+    start: number;
+    end: number;
+    text: string;
+}
+
 export interface SubtitleRecord {
     video_id: string;
     language: string;
     status: SubtitleStatus;
     created_at: string;
     updated_at: string;
+    cues: SubtitleCue[] | null;
 }
 
 export type BackgroundRequest =

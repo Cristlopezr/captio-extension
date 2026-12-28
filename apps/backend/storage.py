@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import boto3
 
@@ -41,3 +41,19 @@ def upload_subtitles(
         ContentType="application/json; charset=utf-8",
     )
     return s3_key
+
+
+def download_subtitles(s3_key: str) -> list[dict[str, Any]]:
+    """Download and parse the UTF-8 subtitle JSON cue array from AWS S3."""
+    s3_client = boto3.client("s3")
+    response = s3_client.get_object(
+        Bucket=settings.s3_bucket_name,
+        Key=s3_key,
+    )
+    raw_bytes = response["Body"].read()
+    payload = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(payload, list):
+        raise ValueError(
+            f"Expected subtitle JSON array at s3://{settings.s3_bucket_name}/{s3_key}"
+        )
+    return payload

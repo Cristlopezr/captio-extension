@@ -1,14 +1,18 @@
 from contextlib import asynccontextmanager
+import json
 import logging
+from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
 
 from config import settings
 from dynamodb import create_or_retry_subtitle, get_subtitle
 from pipeline import enqueue_subtitle_job, shutdown_pipeline
 from schemas import SubtitleCreateRequest, SubtitleResponse
+from storage import download_subtitles
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,6 +35,45 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+
+def _build_subtitle_response(record: dict[str, Any]) -> SubtitleResponse:
+    if record.get("status") != "completed":
+        return SubtitleResponse(**record, cues=None)
+
+    s3_key = record.get("s3_key")
+    if not isinstance(s3_key, str) or not s3_key.strip():
+        logger.error(
+            "Missing or empty s3_key for completed subtitle record %s (%s)",
+            record.get("video_id"),
+            record.get("language"),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Subtitle storage error",
+        )
+
+    try:
+        cues = download_subtitles(s3_key)
+        return SubtitleResponse(**record, cues=cues)
+    except (
+        ClientError,
+        BotoCoreError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        ValidationError,
+    ) as exc:
+        logger.exception(
+            "Failed to load subtitle cues from S3 (%s) for %s (%s)",
+            s3_key,
+            record.get("video_id"),
+            record.get("language"),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Subtitle storage error",
+        ) from exc
 
 
 @app.get("/health")
@@ -62,7 +105,7 @@ def get_subtitle_status(
             detail="Subtitles not found",
         )
 
-    return SubtitleResponse(**record)
+    return _build_subtitle_response(record)
 
 
 @app.post(
@@ -107,4 +150,4 @@ def request_subtitle_generation(
         response.status_code = status.HTTP_202_ACCEPTED
     else:
         response.status_code = status.HTTP_200_OK
-    return SubtitleResponse(**record)
+    return _build_subtitle_response(record)
