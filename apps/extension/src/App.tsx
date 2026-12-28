@@ -1,129 +1,183 @@
-import { useEffect, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { useEffect, useRef, useState } from 'react';
+import type {
+    BackgroundRequest,
+    BackgroundResponse,
+} from './types/subtitles';
 
-interface SubtitleCue {
-    start: number;
-    end: number;
-    text: string;
+type UiState =
+    | 'loading'
+    | 'not_found'
+    | 'processing'
+    | 'completed'
+    | 'failed'
+    | 'error';
+
+const DEFAULT_LANGUAGE = 'es';
+
+function getCurrentVideoId(): string | null {
+    if (!window.location.pathname.startsWith('/watch')) return null;
+    return new URLSearchParams(window.location.search).get('v');
 }
 
-const TARGET_VIDEO_ID = '40SLdQmvODM';
+function sendBackgroundMessage(
+    request: BackgroundRequest,
+): Promise<BackgroundResponse> {
+    return new Promise(resolve => {
+        try {
+            chrome.runtime.sendMessage(
+                request,
+                (response?: BackgroundResponse) => {
+                    if (chrome.runtime.lastError || !response) {
+                        resolve({
+                            ok: false,
+                            statusCode: null,
+                            error:
+                                chrome.runtime.lastError?.message ??
+                                'No response from background script',
+                        });
+                        return;
+                    }
+                    resolve(response);
+                },
+            );
+        } catch (error) {
+            resolve({
+                ok: false,
+                statusCode: null,
+                error:
+                    error instanceof Error ? error.message : 'Messaging error',
+            });
+        }
+    });
+}
 
-const SUBTITULOS_PRUEBA: SubtitleCue[] = [
-    { start: 10.0, end: 13.5, text: 'Esto es exagerado... es demasiado exagerado.' },
-    { start: 14.0, end: 15.8, text: 'Oiga, venga para acá.' },
-    { start: 16.0, end: 17.5, text: 'Al menos debería quitarse el paraguas.' },
-    { start: 17.6, end: 18.8, text: 'Oiga, ¿por qué así...?' },
-    { start: 18.9, end: 20.1, text: '¡Ay, este es mi lugar!' },
-    { start: 20.2, end: 21.8, text: '¿Esto es todo?' },
-    { start: 22.0, end: 23.8, text: 'Pero ¿no hay demasiadas cámaras?' },
-    { start: 24.0, end: 25.3, text: 'Ah, siéntense, siéntense.' },
-    {
-        start: 25.4,
-        end: 29.5,
-        text: 'No, es que somos cuatro personas incluyéndome, pero hay demasiadas cámaras...',
-    },
-    { start: 29.6, end: 31.2, text: 'Es que ya que vinimos hasta acá...' },
-    { start: 31.3, end: 32.3, text: 'Es demasiado para nosotros.' },
-    {
-        start: 32.4,
-        end: 34.8,
-        text: 'Sí, ya que salieron, los directores también están haciendo doble turno hoy.',
-    },
-    { start: 34.9, end: 36.2, text: 'Ah, muchas gracias.' },
-    { start: 36.3, end: 37.6, text: 'Sí, gracias a ustedes, director.' },
-    { start: 37.7, end: 39.2, text: 'Pero igual podrían irse algunos...' },
-    { start: 39.3, end: 40.0, text: 'No, ahora mismo...' },
-];
-
-function isTargetVideo(): boolean {
-    return new URLSearchParams(window.location.search).get('v') === TARGET_VIDEO_ID;
+function mapResponseToUiState(response: BackgroundResponse): UiState {
+    if (!response.ok) return 'error';
+    if (response.data === null) return 'not_found';
+    return response.data.status;
 }
 
 export default function App() {
-    const [active, setActive] = useState(isTargetVideo);
-    const [activeCue, setActiveCue] = useState<SubtitleCue | null>(null);
-    const [playerContainer, setPlayerContainer] = useState<HTMLElement | null>(null);
+    const [videoId, setVideoId] = useState<string | null>(getCurrentVideoId);
+    const [uiState, setUiState] = useState<UiState>('loading');
+    const [subtitlesOn, setSubtitlesOn] = useState(false);
+    const [retryCount, setRetryCount] = useState(0);
+    const activeVideoIdRef = useRef<string | null>(videoId);
 
     useEffect(() => {
-        const syncPage = () => {
-            setPlayerContainer(document.querySelector<HTMLElement>('.html5-video-player'));
-            setActive(isTargetVideo());
-            setActiveCue(null);
+        const handleNavigate = () => {
+            const nextVideoId = getCurrentVideoId();
+            activeVideoIdRef.current = nextVideoId;
+            setVideoId(nextVideoId);
+            setUiState('loading');
+            setSubtitlesOn(false);
         };
 
-        syncPage();
-        window.addEventListener('yt-navigate-finish', syncPage);
-        return () => window.removeEventListener('yt-navigate-finish', syncPage);
+        window.addEventListener('yt-navigate-finish', handleNavigate);
+        return () =>
+            window.removeEventListener('yt-navigate-finish', handleNavigate);
     }, []);
 
     useEffect(() => {
-        if (!active) {
-            setActiveCue(null);
+        activeVideoIdRef.current = videoId;
+        if (!videoId) return;
+
+        let cancelled = false;
+
+        void sendBackgroundMessage({
+            type: 'GET_SUBTITLE_STATUS',
+            videoId,
+            language: DEFAULT_LANGUAGE,
+        }).then(response => {
+            if (cancelled || activeVideoIdRef.current !== videoId) return;
+            setUiState(mapResponseToUiState(response));
+        });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [videoId, retryCount]);
+
+    const handleClick = async () => {
+        if (!videoId || uiState === 'loading' || uiState === 'processing') {
             return;
         }
 
-        const video = document.querySelector<HTMLVideoElement>('video.html5-main-video');
-        if (!video) return;
+        if (uiState === 'completed') {
+            setSubtitlesOn(prev => !prev);
+            return;
+        }
 
-        const handleTimeUpdate = () => {
-            const t = video.currentTime;
-            const match = SUBTITULOS_PRUEBA.find(c => t >= c.start && t <= c.end) ?? null;
-            setActiveCue(match);
+        if (uiState === 'error') {
+            setUiState('loading');
+            setRetryCount(prev => prev + 1);
+            return;
+        }
+
+        const targetVideoId = videoId;
+        setUiState('loading');
+
+        const response = await sendBackgroundMessage({
+            type: 'REQUEST_SUBTITLE_GENERATION',
+            videoId: targetVideoId,
+            language: DEFAULT_LANGUAGE,
+        });
+
+        if (activeVideoIdRef.current !== targetVideoId) return;
+
+        if (!response.ok || !response.data) {
+            setUiState('error');
+            return;
+        }
+
+        setUiState(response.data.status);
+    };
+
+    if (!videoId) return null;
+
+    const isDisabled = uiState === 'loading' || uiState === 'processing';
+
+    const buttonConfig: Record<UiState, { label: string; background: string }> =
+        {
+            loading: { label: 'Cargando...', background: '#52525b' },
+            not_found: { label: 'Generar subtítulos', background: '#2563eb' },
+            processing: {
+                label: 'Generando subtítulos...',
+                background: '#d97706',
+            },
+            completed: {
+                label: subtitlesOn ? 'Subtítulos: ON' : 'Subtítulos: OFF',
+                background: subtitlesOn ? '#16a34a' : '#cc0000',
+            },
+            failed: {
+                label: 'Error al generar (Reintentar)',
+                background: '#dc2626',
+            },
+            error: { label: 'Error de conexión', background: '#71717a' },
         };
 
-        video.addEventListener('timeupdate', handleTimeUpdate);
-        return () => video.removeEventListener('timeupdate', handleTimeUpdate);
-    }, [active]);
+    const { label, background } = buttonConfig[uiState];
 
     return (
-        <>
-            <button
-                onClick={() => setActive(prev => !prev)}
-                style={{
-                    backgroundColor: active ? '#16a34a' : '#cc0000',
-                    color: '#ffffff',
-                    border: 'none',
-                    borderRadius: '18px',
-                    padding: '0 16px',
-                    height: '36px',
-                    fontSize: '14px',
-                    fontWeight: 500,
-                    cursor: 'pointer',
-                    marginLeft: '8px',
-                }}
-            >
-                {active ? 'Subtítulos: ON' : 'Subtítulos: OFF'}
-            </button>
-
-            {active &&
-                playerContainer &&
-                activeCue &&
-                createPortal(
-                    <div
-                        style={{
-                            position: 'absolute',
-                            bottom: '64px',
-                            left: '50%',
-                            transform: 'translateX(-50%)',
-                            backgroundColor: 'rgba(0, 0, 0, 0.78)',
-                            color: '#ffffff',
-                            padding: '8px 16px',
-                            borderRadius: '6px',
-                            fontSize: '20px',
-                            fontWeight: 600,
-                            textAlign: 'center',
-                            pointerEvents: 'none',
-                            zIndex: 9999,
-                            maxWidth: '80%',
-                            lineHeight: 1.4,
-                            textShadow: '0 1px 2px rgba(0,0,0,0.9)',
-                        }}
-                    >
-                        {activeCue.text}
-                    </div>,
-                    playerContainer,
-                )}
-        </>
+        <button
+            type="button"
+            disabled={isDisabled}
+            onClick={() => void handleClick()}
+            style={{
+                backgroundColor: background,
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '18px',
+                padding: '0 16px',
+                height: '36px',
+                fontSize: '14px',
+                fontWeight: 500,
+                cursor: isDisabled ? 'not-allowed' : 'pointer',
+                opacity: isDisabled ? 0.8 : 1,
+                marginLeft: '8px',
+            }}
+        >
+            {label}
+        </button>
     );
 }

@@ -1,6 +1,6 @@
 # SPEC 01 — Connect YouTube extension to FastAPI backend and DynamoDB
 
-> **Status:** Approved
+> **Status:** Implemented
 > **Depends on:** None
 > **Date:** 2026-12-27
 > **Objective:** Connect the YouTube browser extension to the FastAPI backend and AWS DynamoDB via `GET` and `POST` endpoints to automatically check subtitle availability when opening a video and request or retry subtitle generation.
@@ -11,7 +11,7 @@
 
 **In:**
 
-- Configuration in `apps/backend` via `pydantic-settings` to read the DynamoDB table name (`DYNAMODB_TABLE_NAME`, defaulting to `captio-subtitles`) and allowed CORS origins.
+- Configuration in `apps/backend` via `pydantic-settings` to read the required DynamoDB table name (`DYNAMODB_TABLE_NAME`) and required CORS origin regex (`CORS_ORIGIN_REGEX`).
 - AWS DynamoDB repository using `boto3` against a pre-existing table (PK `video_id`, SK `language`).
 - `GET /subtitles/{video_id}?language=es` endpoint returning `200 OK` with the DynamoDB record or `404 Not Found` if it does not exist.
 - `POST /subtitles` endpoint accepting `{ video_id, language }` that:
@@ -39,7 +39,7 @@
 
 ## Data model
 
-### DynamoDB record (`captio-subtitles`)
+### DynamoDB record (`DYNAMODB_TABLE_NAME`)
 
 Composite primary key: `video_id` (Partition Key, `S`) and `language` (Sort Key, `S`).
 
@@ -57,7 +57,7 @@ Composite primary key: `video_id` (Partition Key, `S`) and `language` (Sort Key,
 Conventions:
 
 - `status`: `"processing" | "completed" | "failed"`.
-- `s3_key`: `string | null` (stored as `null` or omitted when created in `processing`; the JSON response always exposes `"s3_key": null` when unset).
+- `s3_key`: `string | null` (stored internally in DynamoDB as `null` when created in `processing`; not exposed in the HTTP API response).
 - `created_at` and `updated_at`: ISO-8601 UTC timestamps. When retrying a `failed` record, `created_at` is preserved and `updated_at` is updated.
 
 ### Backend HTTP contract (`apps/backend/schemas.py`)
@@ -76,7 +76,6 @@ class SubtitleResponse(BaseModel):
     video_id: str
     language: str
     status: SubtitleStatus
-    s3_key: str | None = None
     created_at: str
     updated_at: str
 ```
@@ -99,7 +98,6 @@ export interface SubtitleRecord {
     video_id: string;
     language: string;
     status: SubtitleStatus;
-    s3_key: string | null;
     created_at: string;
     updated_at: string;
 }
@@ -122,7 +120,7 @@ Conventions:
 
 ## Implementation plan
 
-1. **Backend configuration and schemas:** Create `apps/backend/config.py` (using `pydantic-settings` with `dynamodb_table_name: str = "captio-subtitles"` and `cors_origins: list[str] = ["https://www.youtube.com"]`) and `apps/backend/schemas.py`. Add `DYNAMODB_TABLE_NAME=${DYNAMODB_TABLE_NAME:-captio-subtitles}` to `docker-compose.yml`.
+1. **Backend configuration and schemas:** Create `apps/backend/config.py` (using `pydantic-settings` with required `dynamodb_table_name: str` and required `cors_origin_regex: str`) and `apps/backend/schemas.py`. Pass `DYNAMODB_TABLE_NAME` and `CORS_ORIGIN_REGEX` through in `docker-compose.yml`.
 2. **DynamoDB repository:** Create `apps/backend/dynamodb.py` with `get_subtitle(video_id, language)` and `create_or_retry_subtitle(video_id, language)` using `boto3.resource("dynamodb")`. Implement idempotency and `failed` retry logic preserving `created_at` and updating `updated_at`.
 3. **FastAPI endpoints and CORS:** Update `apps/backend/main.py` to register `CORSMiddleware`, `GET /subtitles/{video_id}` (with query parameter `language: str = "es"`), and `POST /subtitles` returning `202` or `200` accordingly. Verify with `docker compose up` and `/docs` or `curl` against AWS DynamoDB.
 4. **Extension types and build setup:** Install `@types/chrome` in `apps/extension/package.json`, create `apps/extension/src/types/subtitles.ts`, and update `apps/extension/vite.config.ts` to bundle both `content: 'src/content.tsx'` and `background: 'src/background.ts'` into standalone files (`content.js` and `background.js`).
@@ -157,7 +155,7 @@ Conventions:
 - **Yes:** Use an MV3 background script with `chrome.runtime.sendMessage` compatible with both Firefox and Chrome (`scripts` + `service_worker` in `manifest.json`). Avoids Mixed Content blocks (`https://www.youtube.com` -> `http://localhost:8000`) and centralizes network permissions.
 - **No:** Direct `fetch` calls from the content script to `http://localhost:8000`.
 - **Yes:** REST contract with `GET /subtitles/{video_id}?language=es` (`200` / `404`) and `POST /subtitles` (`202` on create/retry, `200` idempotent). Keeps standard HTTP semantics and prepares multi-language support without breaking routes.
-- **Yes:** Read `DYNAMODB_TABLE_NAME` (default `captio-subtitles`) via `pydantic-settings` and `VITE_API_BASE_URL` (default `http://localhost:8000`) in the extension, assuming the table already exists in AWS.
+- **Yes:** Require `DYNAMODB_TABLE_NAME` and `CORS_ORIGIN_REGEX` via `pydantic-settings` (no hardcoded defaults) and read `VITE_API_BASE_URL` (default `http://localhost:8000`) in the extension, assuming the table already exists in AWS.
 - **No:** Auto-create the DynamoDB table on startup or add DynamoDB Local to `docker-compose.yml`.
 - **Yes:** Keep the extension button UI labels in Spanish (matching the current `App.tsx` MVP) and allow retrying `POST` when `status` is `failed`.
 - **No:** Add an automated test suite in this spec; verification is performed manually against real AWS DynamoDB and Firefox.

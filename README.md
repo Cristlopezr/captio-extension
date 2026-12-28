@@ -166,6 +166,9 @@ aws login --profile captio
 
 Temporary sessions expire after ~12 hours; re-run `aws login --profile captio` to refresh them. To use a different profile name or region, set `AWS_PROFILE` / `AWS_DEFAULT_REGION` in a local `.env` file.
 
+### Environment Variables
+Copy `.env.example` to `.env` at the repository root and update the values if needed.
+
 ### Run the Backend
 From the repository root:
 ```bash

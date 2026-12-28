@@ -2,10 +2,20 @@
     "manifest_version": 3,
     "name": "Captio",
     "version": "0.1.0",
+    "host_permissions": ["http://localhost:8000/*"],
+    "background": {
+        "scripts": ["background.js"],
+        "service_worker": "background.js"
+    },
     "content_scripts": [
         {
             "matches": ["*://www.youtube.com/*"],
             "js": ["content.js"]
         }
-    ]
+    ],
+    "browser_specific_settings": {
+        "gecko": {
+            "id": "captio@local"
+        }
+    }
 }
