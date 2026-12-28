@@ -4,21 +4,17 @@ A hybrid TypeScript + Python monorepo for a YouTube browser extension that gener
 
 ---
 
-## Current Status vs. Project Vision
+## Overview
 
-### Current Status (End-to-End MVP)
-The repository is organized as a monorepo (`apps/extension` and `apps/backend`) with the full end-to-end subtitle generation, storage, delivery, and YouTube overlay flow working:
+Captio is a hybrid monorepo (`apps/extension` and `apps/backend`) implementing an end-to-end YouTube subtitle generation, storage, delivery, and overlay pipeline:
 - **Chrome & Firefox Manifest V3** extension built with **React + TypeScript + Vite** under `apps/extension/`.
 - Injects into YouTube `/watch` pages ([apps/extension/src/content.tsx](apps/extension/src/content.tsx)) and mounts a control button next to the video actions bar plus a synchronized subtitle overlay ([apps/extension/src/components/SubtitleOverlay.tsx](apps/extension/src/components/SubtitleOverlay.tsx)) portaled into `.html5-video-player` (Normal, Theater, and Fullscreen modes, font size scaled proportionally via `ResizeObserver`, synced via `timeupdate`/`seeked` + binary search).
 - Routes all backend HTTP requests through an MV3 background script ([apps/extension/src/background.ts](apps/extension/src/background.ts)) via `chrome.runtime.sendMessage`, updating Spanish UI states in [apps/extension/src/App.tsx](apps/extension/src/App.tsx) (`Cargando...`, `Generar subtítulos`, `Generando subtítulos...`, `Subtítulos: ON / OFF`, `Error al generar (Reintentar)`, `Error al cargar (Reintentar)`, `Error de conexión`), persisting the `ON / OFF` preference in `chrome.storage.local`, and handling YouTube SPA navigation (`yt-navigate-finish`).
 - `apps/backend/` runs a Dockerized **FastAPI** service managed with `uv`, connected to **AWS DynamoDB** and **AWS S3** (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`) with `pydantic-settings` configuration and CORS. On `202 Accepted`, `POST /subtitles` enqueues a background job (`ThreadPoolExecutor(max_workers=1)`) that downloads YouTube audio via `yt-dlp[default]` (+ Deno) into a temporary directory, transcribes on NVIDIA GPU with `faster-whisper`, translates in compact context-aware chunks via a decoupled OpenAI-compatible LLM provider (defaulting to Gemini `gemini-3.5-flash-lite`, skipping the LLM when the video is already in the target language with `p >= 0.85`), uploads the UTF-8 subtitle JSON to S3 (`subtitles/{video_id}/{language}.json`), and marks DynamoDB as `completed` with its `s3_key` (or `failed` on error). When a record is `completed`, `GET /subtitles/{video_id}` and idempotent `POST /subtitles` (`200 OK`) fetch the JSON cues from S3 and embed them directly in the response.
 
-### Vision (Full Application)
-Connect the extension to a **Python backend** backed by **AWS DynamoDB + S3** to automate the entire pipeline end to end: audio extraction, speech transcription (**faster-whisper**), Spanish translation via a pluggable **LLM**, and shared storage reusable across users.
-
 ---
 
-## Target Application Flow
+## Application Flow
 
 ```text
 User opens a YouTube video
@@ -34,7 +30,8 @@ Extension queries backend for (video_id, language="es")
   │
   ├──► status: "processing"  ──► Shows "Generating subtitles..."
   │
-  └──► status: "completed"   ──► Fetches JSON from S3 and shows "Subtitles: ON / OFF"
+  └──► status: "completed"   ──► Returns embedded cues from S3, shows "Subtitles: ON / OFF"
+                                 (persisted), and renders the player overlay
 ```
 
 ### Asynchronous Backend Pipeline
@@ -51,11 +48,11 @@ When a user clicks **"Generate Subtitles"**:
 
 ## Architecture & Tech Stack
 
-### Extension (`apps/extension` — Current)
+### Extension (`apps/extension`)
 - **React 19** + **TypeScript** + **Vite 8** (managed with `pnpm`)
 - **Chrome & Firefox Extension Manifest V3** (`apps/extension/public/manifest.json`)
 
-### Backend & Processing (`apps/backend` — Current)
+### Backend & Processing (`apps/backend`)
 - **Python** (FastAPI HTTP API + background worker, managed with `uv`)
 - **yt-dlp** (`yt-dlp[default]` + Deno) for downloading YouTube audio
 - **faster-whisper** (running locally on NVIDIA GPU during development)
@@ -68,7 +65,7 @@ When a user clicks **"Generate Subtitles"**:
   - **Core attributes:** `status` (`processing` | `completed` | `failed`), `s3_key`, `created_at`, `updated_at`
 - **S3:** Stores the final subtitle JSON files (e.g. `subtitles/{video_id}/{language}.json`).
 
-### Initial Design Decisions
+### Design Decisions
 - **English-first codebase and docs, Spanish UI:** All code, identifiers, and documentation are written in English; extension UI labels and generated subtitles default to Spanish (`es`).
 - **No authentication in v1:** Generated subtitles act as a shared cache keyed by `(video_id, language)`.
 - **Near-zero development cost:** Local NVIDIA GPU execution for faster-whisper, free/low-cost LLM provider, and lightweight DynamoDB + S3 usage.
@@ -186,7 +183,7 @@ aws login --profile captio
 Temporary sessions expire after ~12 hours; re-run `aws login --profile captio` to refresh them. To use a different profile name or region, set `AWS_PROFILE` / `AWS_DEFAULT_REGION` in a local `.env` file.
 
 ### Environment Variables
-Copy `.env.example` to `.env` at the repository root and update the values if needed.
+Copy `.env.example` to `.env` at the repository root and set the required values (`DYNAMODB_TABLE_NAME`, `CORS_ORIGIN_REGEX`, `S3_BUCKET_NAME`, `LLM_API_KEY`). Optional LLM and `faster-whisper` overrides are also documented in `.env.example`.
 
 ### Run the Backend
 From the repository root:
@@ -194,10 +191,10 @@ From the repository root:
 docker compose up --build
 ```
 
-The API runs on `http://localhost:8000` (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`, interactive docs at `/docs`).
+Docker automatically installs all locked Python dependencies from `uv.lock` during the build. The API runs on `http://localhost:8000` (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`, interactive docs at `/docs`).
 
-### Add Python Dependencies
-From the repository root (PowerShell):
+### Add New Python Dependencies (Development Only)
+Only needed when adding a new package to `pyproject.toml` / `uv.lock` (from the repository root in PowerShell):
 ```powershell
 docker run --rm -v "${PWD}\apps\backend:/app" -w /app ghcr.io/astral-sh/uv:python3.11-bookworm-slim uv add --no-sync <package>
 ```
