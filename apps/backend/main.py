@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import logging
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -6,11 +7,23 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from config import settings
 from dynamodb import create_or_retry_subtitle, get_subtitle
+from pipeline import enqueue_subtitle_job, shutdown_pipeline
 from schemas import SubtitleCreateRequest, SubtitleResponse
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Captio Backend")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    shutdown_pipeline()
+
+
+app = FastAPI(title="Captio Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -86,7 +99,12 @@ def request_subtitle_generation(
             detail="DynamoDB service error",
         ) from exc
 
-    response.status_code = (
-        status.HTTP_202_ACCEPTED if created_or_retried else status.HTTP_200_OK
-    )
+    if created_or_retried:
+        enqueue_subtitle_job(
+            video_id=payload.video_id,
+            language=payload.language,
+        )
+        response.status_code = status.HTTP_202_ACCEPTED
+    else:
+        response.status_code = status.HTTP_200_OK
     return SubtitleResponse(**record)

@@ -11,7 +11,7 @@ The repository is organized as a monorepo (`apps/extension` and `apps/backend`) 
 - **Chrome & Firefox Manifest V3** extension built with **React + TypeScript + Vite** under `apps/extension/`.
 - Injects into YouTube `/watch` pages ([apps/extension/src/content.tsx](apps/extension/src/content.tsx)) and mounts a control button next to the video actions bar.
 - Routes all backend HTTP requests through an MV3 background script ([apps/extension/src/background.ts](apps/extension/src/background.ts)) via `chrome.runtime.sendMessage`, updating Spanish UI states in [apps/extension/src/App.tsx](apps/extension/src/App.tsx) (`Cargando...`, `Generar subtítulos`, `Generando subtítulos...`, `Subtítulos: ON / OFF`, `Error al generar (Reintentar)`, `Error de conexión`) and handling YouTube SPA navigation (`yt-navigate-finish`). Subtitle overlay rendering is paused until S3 integration lands.
-- `apps/backend/` runs a Dockerized **FastAPI** service managed with `uv`, connected to **AWS DynamoDB** (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`) with `pydantic-settings` configuration and CORS, and pre-configured with `faster-whisper`, `yt-dlp`, `boto3`, and NVIDIA GPU passthrough via `docker-compose.yml`.
+- `apps/backend/` runs a Dockerized **FastAPI** service managed with `uv`, connected to **AWS DynamoDB** (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`) with `pydantic-settings` configuration and CORS. On `202 Accepted`, `POST /subtitles` enqueues a background job (`ThreadPoolExecutor(max_workers=1)`) that downloads YouTube audio via `yt-dlp` into a temporary directory and transcribes it on NVIDIA GPU with `faster-whisper`, marking DynamoDB as `failed` on error (LLM translation and S3 upload are next).
 
 ### Vision (Full Application)
 Connect the extension to a **Python backend** backed by **AWS DynamoDB + S3** to automate the entire pipeline end to end: audio extraction, speech transcription (**faster-whisper**), Spanish translation via a pluggable **LLM**, and shared storage reusable across users.
@@ -122,10 +122,13 @@ captio/
 │   │   └── package.json
 │   └── backend/                   # Python FastAPI service & async subtitle pipeline (in progress)
 │       ├── Dockerfile             # Python 3.11 + uv + CUDA 12 runtime libs (cuBLAS, cuDNN 9)
-│       ├── config.py              # pydantic-settings configuration (DYNAMODB_TABLE_NAME, CORS_ORIGIN_REGEX)
-│       ├── dynamodb.py            # AWS DynamoDB repository (get / create / retry)
+│       ├── audio.py               # YouTube audio downloader via yt-dlp
+│       ├── config.py              # pydantic-settings configuration (DynamoDB, CORS, Whisper)
+│       ├── dynamodb.py            # AWS DynamoDB repository (get / create / retry / mark failed)
+│       ├── pipeline.py            # Single-worker FIFO executor orchestrating download + transcription
 │       ├── schemas.py             # Pydantic request/response models
-│       ├── main.py                # FastAPI entrypoint (GET /health, GET/POST /subtitles)
+│       ├── transcriber.py         # Lazy-loaded faster-whisper GPU singleton & transcription
+│       ├── main.py                # FastAPI entrypoint (GET /health, GET/POST /subtitles, lifespan)
 │       ├── pyproject.toml         # Python dependencies
 │       └── uv.lock                # Locked dependency versions
 ├── specs/                         # Feature specifications
@@ -204,8 +207,8 @@ docker run --rm -v "${PWD}\apps\backend:/app" -w /app ghcr.io/astral-sh/uv:pytho
 - [x] Scaffold Dockerized FastAPI backend with `uv` and NVIDIA GPU support
 - [x] Integrate AWS DynamoDB (`video_id` + `language` + `status`) metadata endpoints
 - [x] Connect extension to backend (generate, generating, ON/OFF, and error/retry states)
-- [ ] Implement background job execution in the backend
-- [ ] Integrate AWS S3 storage and render fetched subtitle cues in the YouTube player
-- [ ] Integrate local `yt-dlp` + `faster-whisper` (NVIDIA GPU) pipeline
+- [x] Implement background job execution in the backend
+- [x] Integrate local `yt-dlp` + `faster-whisper` (NVIDIA GPU) pipeline
 - [ ] Implement decoupled LLM translation layer preserving JSON schema and timestamps
+- [ ] Integrate AWS S3 storage and render fetched subtitle cues in the YouTube player
 - [ ] Future improvements: status polling, multi-language support, cloud GPU deployment

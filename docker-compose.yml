@@ -13,6 +13,10 @@ services:
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
       - DYNAMODB_TABLE_NAME
       - CORS_ORIGIN_REGEX
+      - WHISPER_MODEL_SIZE=${WHISPER_MODEL_SIZE:-small}
+      - WHISPER_DEVICE=${WHISPER_DEVICE:-cuda}
+      - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-float16}
+      - WHISPER_VAD_FILTER=${WHISPER_VAD_FILTER:-true}
     command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
     deploy:
       resources:

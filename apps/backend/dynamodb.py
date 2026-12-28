@@ -89,3 +89,34 @@ def create_or_retry_subtitle(
             f"Subtitle record ({video_id}, {language}) disappeared during concurrent access"
         )
     return existing, False
+
+
+def mark_subtitle_failed(
+    video_id: str,
+    language: str = "es",
+) -> dict[str, Any] | None:
+    """Mark an existing subtitle record as failed without altering created_at or s3_key."""
+    table = _get_table()
+    now = datetime.now(timezone.utc).isoformat()
+
+    try:
+        response = table.update_item(
+            Key={"video_id": video_id, "language": language},
+            UpdateExpression="SET #st = :failed, updated_at = :now",
+            ConditionExpression="attribute_exists(video_id) AND attribute_exists(#lang)",
+            ExpressionAttributeNames={
+                "#st": "status",
+                "#lang": "language",
+            },
+            ExpressionAttributeValues={
+                ":failed": "failed",
+                ":now": now,
+            },
+            ReturnValues="ALL_NEW",
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return None
+        raise
+
+    return _normalize_item(response["Attributes"])
