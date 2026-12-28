@@ -1,6 +1,6 @@
 # SPEC 03 — Decoupled LLM Spanish translation, S3 upload, and DynamoDB completion
 
-> **Status:** Approved
+> **Status:** Implemented
 > **Depends on:** SPEC 01, SPEC 02
 > **Date:** 2026-12-28
 > **Objective:** Extend the backend background pipeline to translate transcribed segments into Spanish in compact context-aware chunks through a decoupled OpenAI-compatible LLM provider (starting with Gemini), upload the resulting subtitle JSON to AWS S3, and mark the DynamoDB record as `completed` with its `s3_key`.
