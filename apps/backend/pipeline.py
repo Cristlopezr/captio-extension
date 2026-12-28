@@ -4,12 +4,15 @@ from pathlib import Path
 import tempfile
 
 from audio import download_audio
-from dynamodb import mark_subtitle_failed
+from dynamodb import mark_subtitle_completed, mark_subtitle_failed
+from storage import upload_subtitles
 from transcriber import transcribe_audio
+from translator import SubtitleCue, get_translator
 
 logger = logging.getLogger(__name__)
 
 _SAMPLE_SEGMENT_COUNT = 3
+_SKIP_TRANSLATION_MIN_PROBABILITY = 0.85
 _executor: ThreadPoolExecutor | None = None
 
 
@@ -40,7 +43,7 @@ def shutdown_pipeline() -> None:
 
 
 def process_subtitle_job(video_id: str, language: str) -> None:
-    """Download YouTube audio and transcribe it on GPU, marking DynamoDB failed on error."""
+    """Download, transcribe, translate, upload to S3, and update DynamoDB status."""
     logger.info("Starting subtitle job for %s (%s)", video_id, language)
     try:
         with tempfile.TemporaryDirectory(prefix=f"captio-{video_id}-") as tmp_dir:
@@ -64,6 +67,57 @@ def process_subtitle_job(video_id: str, language: str) -> None:
             result.duration,
             len(result.segments),
             sample,
+        )
+
+        if not result.segments:
+            raise ValueError(
+                f"Transcription produced zero segments for {video_id} ({language})"
+            )
+
+        translation_skipped = (
+            result.language == language
+            and result.language_probability >= _SKIP_TRANSLATION_MIN_PROBABILITY
+        )
+        if translation_skipped:
+            logger.info(
+                "Skipping LLM translation for %s (%s): detected_language=%s (p=%.2f)",
+                video_id,
+                language,
+                result.language,
+                result.language_probability,
+            )
+            cues = [
+                SubtitleCue(start=seg.start, end=seg.end, text=seg.text)
+                for seg in result.segments
+            ]
+        else:
+            translator = get_translator()
+            cues = translator.translate(
+                segments=result.segments,
+                source_language=result.language,
+                target_language=language,
+            )
+
+        s3_key = upload_subtitles(video_id=video_id, language=language, cues=cues)
+        completed = mark_subtitle_completed(
+            video_id=video_id,
+            language=language,
+            s3_key=s3_key,
+        )
+        if completed is None:
+            raise RuntimeError(
+                f"Could not mark {video_id} ({language}) as completed: "
+                "DynamoDB record not found"
+            )
+
+        logger.info(
+            "Completed subtitle job for %s (%s): segments=%d, s3_key=%s, "
+            "translation_skipped=%s",
+            video_id,
+            language,
+            len(cues),
+            s3_key,
+            translation_skipped,
         )
     except Exception:
         logger.exception("Subtitle pipeline failed for %s (%s)", video_id, language)

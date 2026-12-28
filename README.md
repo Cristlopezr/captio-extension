@@ -10,8 +10,8 @@ A hybrid TypeScript + Python monorepo for a YouTube browser extension that gener
 The repository is organized as a monorepo (`apps/extension` and `apps/backend`) with the extension connected to the FastAPI backend and AWS DynamoDB:
 - **Chrome & Firefox Manifest V3** extension built with **React + TypeScript + Vite** under `apps/extension/`.
 - Injects into YouTube `/watch` pages ([apps/extension/src/content.tsx](apps/extension/src/content.tsx)) and mounts a control button next to the video actions bar.
-- Routes all backend HTTP requests through an MV3 background script ([apps/extension/src/background.ts](apps/extension/src/background.ts)) via `chrome.runtime.sendMessage`, updating Spanish UI states in [apps/extension/src/App.tsx](apps/extension/src/App.tsx) (`Cargando...`, `Generar subtítulos`, `Generando subtítulos...`, `Subtítulos: ON / OFF`, `Error al generar (Reintentar)`, `Error de conexión`) and handling YouTube SPA navigation (`yt-navigate-finish`). Subtitle overlay rendering is paused until S3 integration lands.
-- `apps/backend/` runs a Dockerized **FastAPI** service managed with `uv`, connected to **AWS DynamoDB** (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`) with `pydantic-settings` configuration and CORS. On `202 Accepted`, `POST /subtitles` enqueues a background job (`ThreadPoolExecutor(max_workers=1)`) that downloads YouTube audio via `yt-dlp` into a temporary directory and transcribes it on NVIDIA GPU with `faster-whisper`, marking DynamoDB as `failed` on error (LLM translation and S3 upload are next).
+- Routes all backend HTTP requests through an MV3 background script ([apps/extension/src/background.ts](apps/extension/src/background.ts)) via `chrome.runtime.sendMessage`, updating Spanish UI states in [apps/extension/src/App.tsx](apps/extension/src/App.tsx) (`Cargando...`, `Generar subtítulos`, `Generando subtítulos...`, `Subtítulos: ON / OFF`, `Error al generar (Reintentar)`, `Error de conexión`) and handling YouTube SPA navigation (`yt-navigate-finish`). Subtitle delivery to the extension and overlay rendering on the YouTube player are next.
+- `apps/backend/` runs a Dockerized **FastAPI** service managed with `uv`, connected to **AWS DynamoDB** and **AWS S3** (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`) with `pydantic-settings` configuration and CORS. On `202 Accepted`, `POST /subtitles` enqueues a background job (`ThreadPoolExecutor(max_workers=1)`) that downloads YouTube audio via `yt-dlp[default]` (+ Deno) into a temporary directory, transcribes on NVIDIA GPU with `faster-whisper`, translates in compact context-aware chunks via a decoupled OpenAI-compatible LLM provider (defaulting to Gemini `gemini-3.5-flash-lite`, skipping the LLM when the video is already in the target language with `p >= 0.85`), uploads the UTF-8 subtitle JSON to S3 (`subtitles/{video_id}/{language}.json`), and marks DynamoDB as `completed` with its `s3_key` (or `failed` on error).
 
 ### Vision (Full Application)
 Connect the extension to a **Python backend** backed by **AWS DynamoDB + S3** to automate the entire pipeline end to end: audio extraction, speech transcription (**faster-whisper**), Spanish translation via a pluggable **LLM**, and shared storage reusable across users.
@@ -55,11 +55,11 @@ When a user clicks **"Generate Subtitles"**:
 - **React 19** + **TypeScript** + **Vite 8** (managed with `pnpm`)
 - **Chrome & Firefox Extension Manifest V3** (`apps/extension/public/manifest.json`)
 
-### Backend & Processing (`apps/backend` — In Progress)
+### Backend & Processing (`apps/backend` — Current)
 - **Python** (FastAPI HTTP API + background worker, managed with `uv`)
-- **yt-dlp** for downloading YouTube audio
+- **yt-dlp** (`yt-dlp[default]` + Deno) for downloading YouTube audio
 - **faster-whisper** (running locally on NVIDIA GPU during development)
-- **Pluggable LLM provider** for Spanish translation (TBD, prioritizing free or minimal-cost models)
+- **Decoupled LLM translator** (`SubtitleTranslator` Protocol + OpenAI-compatible client, defaulting to Gemini `gemini-3.5-flash-lite`)
 
 ### AWS Infrastructure
 - **DynamoDB:** Stores only job metadata and status (avoids high RCU/WCU usage from large payloads and the 400 KB item size limit).
@@ -120,14 +120,16 @@ captio/
 │   │   │   └── main.tsx           # Standard Vite entry point
 │   │   ├── vite.config.ts         # Build setup outputting content.js and background.js
 │   │   └── package.json
-│   └── backend/                   # Python FastAPI service & async subtitle pipeline (in progress)
-│       ├── Dockerfile             # Python 3.11 + uv + CUDA 12 runtime libs (cuBLAS, cuDNN 9)
+│   └── backend/                   # Python FastAPI service & async subtitle pipeline
+│       ├── Dockerfile             # Python 3.11 + uv + Deno + CUDA 12 runtime libs (cuBLAS, cuDNN 9)
 │       ├── audio.py               # YouTube audio downloader via yt-dlp
-│       ├── config.py              # pydantic-settings configuration (DynamoDB, CORS, Whisper)
-│       ├── dynamodb.py            # AWS DynamoDB repository (get / create / retry / mark failed)
-│       ├── pipeline.py            # Single-worker FIFO executor orchestrating download + transcription
+│       ├── config.py              # pydantic-settings configuration (DynamoDB, S3, CORS, LLM, Whisper)
+│       ├── dynamodb.py            # AWS DynamoDB repository (get / create / retry / mark completed & failed)
+│       ├── pipeline.py            # Single-worker FIFO executor orchestrating the full subtitle pipeline
 │       ├── schemas.py             # Pydantic request/response models
+│       ├── storage.py             # AWS S3 subtitle JSON uploader (subtitles/{video_id}/{language}.json)
 │       ├── transcriber.py         # Lazy-loaded faster-whisper GPU singleton & transcription
+│       ├── translator.py          # SubtitleTranslator Protocol & OpenAI-compatible chunked translator
 │       ├── main.py                # FastAPI entrypoint (GET /health, GET/POST /subtitles, lifespan)
 │       ├── pyproject.toml         # Python dependencies
 │       └── uv.lock                # Locked dependency versions
@@ -209,6 +211,7 @@ docker run --rm -v "${PWD}\apps\backend:/app" -w /app ghcr.io/astral-sh/uv:pytho
 - [x] Connect extension to backend (generate, generating, ON/OFF, and error/retry states)
 - [x] Implement background job execution in the backend
 - [x] Integrate local `yt-dlp` + `faster-whisper` (NVIDIA GPU) pipeline
-- [ ] Implement decoupled LLM translation layer preserving JSON schema and timestamps
-- [ ] Integrate AWS S3 storage and render fetched subtitle cues in the YouTube player
+- [x] Implement decoupled LLM translation layer preserving JSON schema and timestamps
+- [x] Upload final subtitle JSON to AWS S3 and mark DynamoDB records as `completed`
+- [ ] Serve subtitle JSON from S3 and render fetched subtitle cues in the YouTube player
 - [ ] Future improvements: status polling, multi-language support, cloud GPU deployment
