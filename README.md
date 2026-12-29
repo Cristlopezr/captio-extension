@@ -1,6 +1,6 @@
 # Captio
 
-A hybrid TypeScript + Python monorepo for a YouTube browser extension that generates, stores, and overlays Spanish-translated subtitles.
+A YouTube browser extension that generates, stores, and overlays AI-translated Spanish subtitles.
 
 ---
 
@@ -12,11 +12,9 @@ YouTube's automatic captions aren't always available right away, and its auto-tr
 
 ## Overview
 
-Captio is a hybrid monorepo (`apps/extension` and `apps/backend`) implementing an end-to-end YouTube subtitle generation, storage, delivery, and overlay pipeline:
-- **Chrome & Firefox Manifest V3** extension built with **React + TypeScript + Vite** under `apps/extension/`.
-- Injects into YouTube `/watch` pages ([apps/extension/src/content.tsx](apps/extension/src/content.tsx)) and mounts a control button next to the video actions bar plus a synchronized subtitle overlay ([apps/extension/src/components/SubtitleOverlay.tsx](apps/extension/src/components/SubtitleOverlay.tsx)) portaled into `.html5-video-player` (Normal, Theater, and Fullscreen modes, font size scaled proportionally via `ResizeObserver`, synced via `timeupdate`/`seeked` + binary search).
-- Routes all backend HTTP requests through an MV3 background script ([apps/extension/src/background.ts](apps/extension/src/background.ts)) via `chrome.runtime.sendMessage`, updating Spanish UI states in [apps/extension/src/App.tsx](apps/extension/src/App.tsx) (`Cargando...`, `Generar subtítulos`, `Generando subtítulos...`, `Subtítulos: ON / OFF`, `Error al generar (Reintentar)`, `Error al cargar (Reintentar)`, `Error de conexión`), persisting the `ON / OFF` preference in `chrome.storage.local`, and handling YouTube SPA navigation (`yt-navigate-finish`).
-- `apps/backend/` runs a Dockerized **FastAPI** service managed with `uv`, connected to **AWS DynamoDB** (single-table `PK`/`SK`) and **AWS S3** (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`) with `pydantic-settings` configuration and CORS. On `202 Accepted`, `POST /subtitles` enqueues a background job (`ThreadPoolExecutor(max_workers=1)`) that first checks DynamoDB for an existing `TRANSCRIPT` record to reuse `transcripts/{video_id}.json` from S3; on a miss (or unreadable S3 object), it downloads YouTube audio via `yt-dlp[default]` (+ Deno) into a temporary directory, transcribes on NVIDIA GPU with `faster-whisper`, and persists the transcript JSON to S3 (`transcripts/{video_id}.json`) and DynamoDB (`SK = "TRANSCRIPT"`). It then translates in compact context-aware chunks via a decoupled OpenAI-compatible LLM provider (defaulting to Gemini `gemini-3.5-flash-lite`, skipping the LLM when the video is already in the target language with `p >= 0.85`), uploads the UTF-8 subtitle JSON to S3 (`subtitles/{video_id}/{language}.json`), and marks the DynamoDB subtitle item as `completed` with its `s3_key` (or `failed` on error). When a record is `completed`, `GET /subtitles/{video_id}` and idempotent `POST /subtitles` (`200 OK`) fetch the JSON cues from S3 and embed them directly in the response.
+Captio consists of two parts in a single repository:
+- **Browser Extension (`apps/extension`):** Chrome & Firefox Manifest V3 extension that adds a subtitle toggle to YouTube's watch page and renders synchronized Spanish subtitles directly over the video player.
+- **Backend (`apps/backend`):** Dockerized FastAPI service backed by **AWS DynamoDB** and **AWS S3** that downloads YouTube audio, transcribes it on GPU with `faster-whisper`, translates it via a swappable LLM provider, and serves the resulting subtitles.
 
 ---
 
@@ -133,17 +131,14 @@ captio/
 │   ├── extension/                 # Browser extension (React + TypeScript + Vite + pnpm)
 │   │   ├── public/
 │   │   │   └── manifest.json      # Chrome + Firefox Manifest V3 config
-│   │   ├── src/
-│   │   │   ├── components/
-│   │   │   │   └── SubtitleOverlay.tsx  # Synced YouTube player subtitle overlay (React Portal)
-│   │   │   ├── types/
-│   │   │   │   └── subtitles.ts   # Shared TypeScript types for API/messaging contract
-│   │   │   ├── background.ts      # MV3 background script handling backend HTTP requests
-│   │   │   ├── content.tsx        # Content script mounting React on YouTube (/watch)
-│   │   │   ├── App.tsx            # Control button, state machine & overlay integration
-│   │   │   └── main.tsx           # Standard Vite entry point
-│   │   ├── vite.config.ts         # Build setup outputting content.js and background.js
-│   │   └── package.json
+│   │   └── src/
+│   │       ├── components/
+│   │       │   └── SubtitleOverlay.tsx  # Synced YouTube player subtitle overlay (React Portal)
+│   │       ├── types/
+│   │       │   └── subtitles.ts   # Shared TypeScript types for API/messaging contract
+│   │       ├── background.ts      # MV3 background script handling backend HTTP requests
+│   │       ├── content.tsx        # Content script mounting React on YouTube (/watch)
+│   │       └── App.tsx            # Control button, state machine & overlay integration
 │   └── backend/                   # Python FastAPI service & async subtitle pipeline
 │       ├── Dockerfile             # Python 3.11 + uv + Deno + CUDA 12 runtime libs (cuBLAS, cuDNN 9)
 │       ├── audio.py               # YouTube audio downloader via yt-dlp
@@ -154,9 +149,7 @@ captio/
 │       ├── storage.py             # AWS S3 uploader & downloader for transcripts and subtitle cues
 │       ├── transcriber.py         # Lazy-loaded faster-whisper GPU singleton & transcription
 │       ├── translator.py          # SubtitleTranslator Protocol & OpenAI-compatible chunked translator
-│       ├── main.py                # FastAPI entrypoint (GET /health, GET/POST /subtitles, lifespan)
-│       ├── pyproject.toml         # Python dependencies
-│       └── uv.lock                # Locked dependency versions
+│       └── main.py                # FastAPI entrypoint (GET /health, GET/POST /subtitles, lifespan)
 ├── specs/                         # Feature specifications
 ├── .env.example                   # Environment variable template
 ├── docker-compose.yml             # Backend container with hot reload, HF cache, and NVIDIA GPU
