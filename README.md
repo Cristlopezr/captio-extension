@@ -4,13 +4,19 @@ A hybrid TypeScript + Python monorepo for a YouTube browser extension that gener
 
 ---
 
+## Why Captio?
+
+YouTube's automatic captions aren't always available right away, and its auto-translated subtitles often miss context or misinterpret natural dialogue. Captio generates subtitles directly from the video's audio using `faster-whisper` transcription and AI-powered contextual translation, rendering them cleanly inside YouTube's player.
+
+---
+
 ## Overview
 
 Captio is a hybrid monorepo (`apps/extension` and `apps/backend`) implementing an end-to-end YouTube subtitle generation, storage, delivery, and overlay pipeline:
 - **Chrome & Firefox Manifest V3** extension built with **React + TypeScript + Vite** under `apps/extension/`.
 - Injects into YouTube `/watch` pages ([apps/extension/src/content.tsx](apps/extension/src/content.tsx)) and mounts a control button next to the video actions bar plus a synchronized subtitle overlay ([apps/extension/src/components/SubtitleOverlay.tsx](apps/extension/src/components/SubtitleOverlay.tsx)) portaled into `.html5-video-player` (Normal, Theater, and Fullscreen modes, font size scaled proportionally via `ResizeObserver`, synced via `timeupdate`/`seeked` + binary search).
 - Routes all backend HTTP requests through an MV3 background script ([apps/extension/src/background.ts](apps/extension/src/background.ts)) via `chrome.runtime.sendMessage`, updating Spanish UI states in [apps/extension/src/App.tsx](apps/extension/src/App.tsx) (`Cargando...`, `Generar subtítulos`, `Generando subtítulos...`, `Subtítulos: ON / OFF`, `Error al generar (Reintentar)`, `Error al cargar (Reintentar)`, `Error de conexión`), persisting the `ON / OFF` preference in `chrome.storage.local`, and handling YouTube SPA navigation (`yt-navigate-finish`).
-- `apps/backend/` runs a Dockerized **FastAPI** service managed with `uv`, connected to **AWS DynamoDB** and **AWS S3** (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`) with `pydantic-settings` configuration and CORS. On `202 Accepted`, `POST /subtitles` enqueues a background job (`ThreadPoolExecutor(max_workers=1)`) that downloads YouTube audio via `yt-dlp[default]` (+ Deno) into a temporary directory, transcribes on NVIDIA GPU with `faster-whisper`, translates in compact context-aware chunks via a decoupled OpenAI-compatible LLM provider (defaulting to Gemini `gemini-3.5-flash-lite`, skipping the LLM when the video is already in the target language with `p >= 0.85`), uploads the UTF-8 subtitle JSON to S3 (`subtitles/{video_id}/{language}.json`), and marks DynamoDB as `completed` with its `s3_key` (or `failed` on error). When a record is `completed`, `GET /subtitles/{video_id}` and idempotent `POST /subtitles` (`200 OK`) fetch the JSON cues from S3 and embed them directly in the response.
+- `apps/backend/` runs a Dockerized **FastAPI** service managed with `uv`, connected to **AWS DynamoDB** (single-table `PK`/`SK`) and **AWS S3** (`GET /health`, `GET /subtitles/{video_id}?language=es`, `POST /subtitles`) with `pydantic-settings` configuration and CORS. On `202 Accepted`, `POST /subtitles` enqueues a background job (`ThreadPoolExecutor(max_workers=1)`) that first checks DynamoDB for an existing `TRANSCRIPT` record to reuse `transcripts/{video_id}.json` from S3; on a miss (or unreadable S3 object), it downloads YouTube audio via `yt-dlp[default]` (+ Deno) into a temporary directory, transcribes on NVIDIA GPU with `faster-whisper`, and persists the transcript JSON to S3 (`transcripts/{video_id}.json`) and DynamoDB (`SK = "TRANSCRIPT"`). It then translates in compact context-aware chunks via a decoupled OpenAI-compatible LLM provider (defaulting to Gemini `gemini-3.5-flash-lite`, skipping the LLM when the video is already in the target language with `p >= 0.85`), uploads the UTF-8 subtitle JSON to S3 (`subtitles/{video_id}/{language}.json`), and marks the DynamoDB subtitle item as `completed` with its `s3_key` (or `failed` on error). When a record is `completed`, `GET /subtitles/{video_id}` and idempotent `POST /subtitles` (`200 OK`) fetch the JSON cues from S3 and embed them directly in the response.
 
 ---
 
@@ -37,12 +43,11 @@ Extension queries backend for (video_id, language="es")
 ### Asynchronous Backend Pipeline
 When a user clicks **"Generate Subtitles"**:
 
-1. **Idempotency check:** The backend queries **DynamoDB** by `(video_id, language)` again to prevent duplicate processing.
-2. **Job record creation:** If no record exists, it inserts a DynamoDB item with `status: "processing"`.
-3. **Audio download (`yt-dlp`):** Downloads the best audio track from YouTube using `yt_dlp` (`format: "bestaudio/best"`).
-4. **Transcription (`faster-whisper`):** Runs locally on an NVIDIA GPU during development to transcribe the audio into timestamped segments (`start`, `end`, `text`).
-5. **Translation (`LLM`):** Sends the transcript to an LLM (behind a decoupled provider interface so free or low-cost models can be swapped in easily) to translate into natural Spanish while preserving timestamps.
-6. **Storage & completion:** Uploads the final subtitle JSON to **AWS S3** and updates the **DynamoDB** item to `status: "completed"` (along with the S3 object reference).
+1. **Idempotency check & job record creation:** The backend checks **DynamoDB** for `PK = "VIDEO#{video_id}"`, `SK = "SUBTITLE#{language}"`. If no record exists it creates one with `status: "processing"`; if it was `failed` it resets it to `processing`; if it is already `processing` or `completed` it returns it untouched (`200 OK`).
+2. **Transcript cache lookup:** At the start of the background job, the worker queries DynamoDB for `PK = "VIDEO#{video_id}"`, `SK = "TRANSCRIPT"`. If present, it downloads `transcripts/{video_id}.json` from **AWS S3** and skips directly to translation (falling back to fresh transcription with a warning if the S3 object is missing or corrupt).
+3. **Audio download (`yt-dlp`) & transcription (`faster-whisper`):** On a transcript cache miss, downloads the best audio track from YouTube (`format: "bestaudio/best"`), transcribes locally on an NVIDIA GPU into timestamped segments (`start`, `end`, `text`), uploads `{language, language_probability, duration, segments}` to S3 (`transcripts/{video_id}.json`), and persists the `TRANSCRIPT` item in DynamoDB.
+4. **Translation (`LLM`):** Sends the transcript to an LLM (behind a decoupled provider interface so free or low-cost models can be swapped in easily) to translate into natural Spanish while preserving timestamps (skipped if Whisper already detected the target language with `p >= 0.85`).
+5. **Storage & completion:** Uploads the final subtitle JSON to **AWS S3** (`subtitles/{video_id}/{language}.json`) and updates the **DynamoDB** `SUBTITLE#{language}` item to `status: "completed"` (along with its `s3_key`).
 
 ---
 
@@ -59,11 +64,12 @@ When a user clicks **"Generate Subtitles"**:
 - **Decoupled LLM translator** (`SubtitleTranslator` Protocol + OpenAI-compatible client, defaulting to Gemini `gemini-3.5-flash-lite`)
 
 ### AWS Infrastructure
-- **DynamoDB:** Stores only job metadata and status (avoids high RCU/WCU usage from large payloads and the 400 KB item size limit).
-  - **Partition Key:** `video_id` (String)
-  - **Sort Key:** `language` (String, defaulting to `"es"` — ready for multi-language support later)
-  - **Core attributes:** `status` (`processing` | `completed` | `failed`), `s3_key`, `created_at`, `updated_at`
-- **S3:** Stores the final subtitle JSON files (e.g. `subtitles/{video_id}/{language}.json`).
+- **DynamoDB:** Single-table design storing only job and transcript metadata (avoids high RCU/WCU usage from large payloads and the 400 KB item size limit).
+  - **Partition Key:** `PK` (String, e.g. `VIDEO#{video_id}`)
+  - **Sort Key:** `SK` (String):
+    - `SUBTITLE#{language}` (`entity_type: "SUBTITLE"`, `video_id`, `language`, `status`: `processing` | `completed` | `failed`, `s3_key`, `created_at`, `updated_at`)
+    - `TRANSCRIPT` (`entity_type: "TRANSCRIPT"`, `video_id`, `detected_language`, `s3_key`, `whisper_model`, `created_at`, `updated_at`)
+- **S3:** Stores cached Whisper transcript JSONs (`transcripts/{video_id}.json`) and final translated subtitle JSONs (`subtitles/{video_id}/{language}.json`).
 
 ### Design Decisions
 - **English-first codebase and docs, Spanish UI:** All code, identifiers, and documentation are written in English; extension UI labels and generated subtitles default to Spanish (`es`).
@@ -96,6 +102,25 @@ The file stored in S3 and consumed by the extension is a JSON array of cues:
 - `start` / `end`: timestamps in seconds (`number`).
 - `text`: translated subtitle line (Spanish).
 
+### Transcript JSON Format (`transcripts/{video_id}.json`)
+
+Cached `faster-whisper` output stored in S3 for reuse across retries and future target languages:
+
+```json
+{
+  "language": "en",
+  "language_probability": 0.99,
+  "duration": 184.5,
+  "segments": [
+    {
+      "start": 0.0,
+      "end": 3.4,
+      "text": "Hello everyone, welcome back."
+    }
+  ]
+}
+```
+
 ---
 
 ## Monorepo Structure
@@ -123,10 +148,10 @@ captio/
 │       ├── Dockerfile             # Python 3.11 + uv + Deno + CUDA 12 runtime libs (cuBLAS, cuDNN 9)
 │       ├── audio.py               # YouTube audio downloader via yt-dlp
 │       ├── config.py              # pydantic-settings configuration (DynamoDB, S3, CORS, LLM, Whisper)
-│       ├── dynamodb.py            # AWS DynamoDB repository (get / create / retry / mark completed & failed)
+│       ├── dynamodb.py            # AWS DynamoDB single-table repository (SUBTITLE & TRANSCRIPT items)
 │       ├── pipeline.py            # Single-worker FIFO executor orchestrating the full subtitle pipeline
 │       ├── schemas.py             # Pydantic request/response models (including SubtitleCueSchema)
-│       ├── storage.py             # AWS S3 subtitle JSON uploader & downloader (subtitles/{video_id}/{language}.json)
+│       ├── storage.py             # AWS S3 uploader & downloader for transcripts and subtitle cues
 │       ├── transcriber.py         # Lazy-loaded faster-whisper GPU singleton & transcription
 │       ├── translator.py          # SubtitleTranslator Protocol & OpenAI-compatible chunked translator
 │       ├── main.py                # FastAPI entrypoint (GET /health, GET/POST /subtitles, lifespan)
@@ -206,10 +231,11 @@ docker run --rm -v "${PWD}\apps\backend:/app" -w /app ghcr.io/astral-sh/uv:pytho
 - [x] Extension MVP on YouTube with subtitle overlay
 - [x] Audio extraction proof of concept with `yt-dlp`
 - [x] Scaffold Dockerized FastAPI backend with `uv` and NVIDIA GPU support
-- [x] Integrate AWS DynamoDB (`video_id` + `language` + `status`) metadata endpoints
+- [x] Integrate AWS DynamoDB single-table (`PK` / `SK`) metadata repository for subtitles and transcripts
 - [x] Connect extension to backend (generate, generating, ON/OFF, and error/retry states)
 - [x] Implement background job execution in the backend
 - [x] Integrate local `yt-dlp` + `faster-whisper` (NVIDIA GPU) pipeline
+- [x] Cache `faster-whisper` transcripts in S3 (`transcripts/{video_id}.json`) and DynamoDB (`SK = "TRANSCRIPT"`) for retry reuse
 - [x] Implement decoupled LLM translation layer preserving JSON schema and timestamps
 - [x] Upload final subtitle JSON to AWS S3 and mark DynamoDB records as `completed`
 - [x] Serve subtitle JSON from S3 and render fetched subtitle cues in the YouTube player

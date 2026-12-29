@@ -1,6 +1,6 @@
 # SPEC 05 — Single-table DynamoDB migration and S3 transcript caching
 
-> **Status:** Approved
+> **Status:** Implemented
 > **Depends on:** SPEC 01, SPEC 02, SPEC 03
 > **Date:** 2026-12-29
 > **Objective:** Migrate the backend DynamoDB repository to a single-table `PK`/`SK` design and cache `faster-whisper` transcripts in AWS S3 so retries and subsequent translation jobs reuse the stored transcript without re-downloading audio or re-transcribing.

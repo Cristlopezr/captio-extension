@@ -6,10 +6,20 @@ from botocore.exceptions import ClientError
 
 from config import settings
 
+_TRANSCRIPT_SK = "TRANSCRIPT"
+
 
 def _get_table():
     dynamodb = boto3.resource("dynamodb")
     return dynamodb.Table(settings.dynamodb_table_name)
+
+
+def _video_pk(video_id: str) -> str:
+    return f"VIDEO#{video_id}"
+
+
+def _subtitle_sk(language: str) -> str:
+    return f"SUBTITLE#{language}"
 
 
 def _normalize_item(item: dict[str, Any]) -> dict[str, Any]:
@@ -23,9 +33,22 @@ def _normalize_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_transcript_item(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "video_id": item["video_id"],
+        "detected_language": item["detected_language"],
+        "s3_key": item.get("s3_key"),
+        "whisper_model": item.get("whisper_model"),
+        "created_at": item["created_at"],
+        "updated_at": item["updated_at"],
+    }
+
+
 def get_subtitle(video_id: str, language: str = "es") -> dict[str, Any] | None:
     table = _get_table()
-    response = table.get_item(Key={"video_id": video_id, "language": language})
+    response = table.get_item(
+        Key={"PK": _video_pk(video_id), "SK": _subtitle_sk(language)}
+    )
     item = response.get("Item")
     if item is None:
         return None
@@ -44,7 +67,10 @@ def create_or_retry_subtitle(
     """
     table = _get_table()
     now = datetime.now(timezone.utc).isoformat()
+    key = {"PK": _video_pk(video_id), "SK": _subtitle_sk(language)}
     new_item: dict[str, Any] = {
+        **key,
+        "entity_type": "SUBTITLE",
         "video_id": video_id,
         "language": language,
         "status": "processing",
@@ -56,17 +82,16 @@ def create_or_retry_subtitle(
     try:
         table.put_item(
             Item=new_item,
-            ConditionExpression="attribute_not_exists(video_id) AND attribute_not_exists(#lang)",
-            ExpressionAttributeNames={"#lang": "language"},
+            ConditionExpression="attribute_not_exists(PK) AND attribute_not_exists(SK)",
         )
-        return new_item, True
+        return _normalize_item(new_item), True
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
             raise
 
     try:
         response = table.update_item(
-            Key={"video_id": video_id, "language": language},
+            Key=key,
             UpdateExpression="SET #st = :processing, updated_at = :now, s3_key = :s3_key",
             ConditionExpression="#st = :failed",
             ExpressionAttributeNames={"#st": "status"},
@@ -101,13 +126,10 @@ def mark_subtitle_failed(
 
     try:
         response = table.update_item(
-            Key={"video_id": video_id, "language": language},
+            Key={"PK": _video_pk(video_id), "SK": _subtitle_sk(language)},
             UpdateExpression="SET #st = :failed, updated_at = :now",
-            ConditionExpression="attribute_exists(video_id) AND attribute_exists(#lang)",
-            ExpressionAttributeNames={
-                "#st": "status",
-                "#lang": "language",
-            },
+            ConditionExpression="attribute_exists(PK) AND attribute_exists(SK)",
+            ExpressionAttributeNames={"#st": "status"},
             ExpressionAttributeValues={
                 ":failed": "failed",
                 ":now": now,
@@ -133,13 +155,10 @@ def mark_subtitle_completed(
 
     try:
         response = table.update_item(
-            Key={"video_id": video_id, "language": language},
+            Key={"PK": _video_pk(video_id), "SK": _subtitle_sk(language)},
             UpdateExpression="SET #st = :completed, s3_key = :s3_key, updated_at = :now",
-            ConditionExpression="attribute_exists(video_id) AND attribute_exists(#lang)",
-            ExpressionAttributeNames={
-                "#st": "status",
-                "#lang": "language",
-            },
+            ConditionExpression="attribute_exists(PK) AND attribute_exists(SK)",
+            ExpressionAttributeNames={"#st": "status"},
             ExpressionAttributeValues={
                 ":completed": "completed",
                 ":s3_key": s3_key,
@@ -153,3 +172,48 @@ def mark_subtitle_completed(
         raise
 
     return _normalize_item(response["Attributes"])
+
+
+def get_transcript(video_id: str) -> dict[str, Any] | None:
+    """Fetch a cached transcript metadata record for a video."""
+    table = _get_table()
+    response = table.get_item(
+        Key={"PK": _video_pk(video_id), "SK": _TRANSCRIPT_SK}
+    )
+    item = response.get("Item")
+    if item is None:
+        return None
+    return _normalize_transcript_item(item)
+
+
+def save_transcript(
+    video_id: str,
+    detected_language: str,
+    s3_key: str,
+    whisper_model: str,
+) -> dict[str, Any]:
+    """Upsert a transcript cache record, preserving created_at on overwrite."""
+    table = _get_table()
+    now = datetime.now(timezone.utc).isoformat()
+    response = table.update_item(
+        Key={"PK": _video_pk(video_id), "SK": _TRANSCRIPT_SK},
+        UpdateExpression=(
+            "SET entity_type = :entity_type, "
+            "video_id = :video_id, "
+            "detected_language = :detected_language, "
+            "s3_key = :s3_key, "
+            "whisper_model = :whisper_model, "
+            "created_at = if_not_exists(created_at, :now), "
+            "updated_at = :now"
+        ),
+        ExpressionAttributeValues={
+            ":entity_type": "TRANSCRIPT",
+            ":video_id": video_id,
+            ":detected_language": detected_language,
+            ":s3_key": s3_key,
+            ":whisper_model": whisper_model,
+            ":now": now,
+        },
+        ReturnValues="ALL_NEW",
+    )
+    return _normalize_transcript_item(response["Attributes"])
